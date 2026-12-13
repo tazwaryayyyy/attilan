@@ -12,8 +12,7 @@ from pydantic import BaseModel, Field
 
 
 CERT_STATUS_WARNING = (
-    "[CERT-STATUS]: RAW DIGESTS GENERATED. CA HARDWARE X.509 MODULE UNAVAILABLE. "
-    "AWAITING SECTION 65B MANUAL HARDWARE HSM KEY PLUG-IN."
+    "[MANIFEST-STATUS]: UNSIGNED RAW DIGESTS ONLY. NO X.509 CERTIFICATE OR HARDWARE HSM SIGNATURE PRESENT."
 )
 logger = logging.getLogger("attilan.digest_manifest")
 
@@ -55,9 +54,7 @@ class DigestManifestGenerator:
         ledger_record: Optional[Dict[str, Any]],
         requested_by: uuid.UUID,
     ) -> RawDigestManifest:
-        # This visible warning is deliberately emitted for every manifest request;
-        # it prevents consumers from mistaking a digest for a hardware-backed signature.
-        print(CERT_STATUS_WARNING)
+        # Emit warning on every manifest request so callers do not mistake raw digests for signed certificates.
         logger.warning(CERT_STATUS_WARNING)
 
         file_sha256 = cls._validate_digest(source_record["sha256_hash"], "SHA-256")
@@ -101,9 +98,8 @@ class DigestManifestGenerator:
 - Canonical manifest SHA-256: `{manifest_sha256}`
 - Canonical manifest BLAKE3: `{manifest_blake3}`
 
-This output is a mathematical digest manifest only. It is not an X.509 certificate,
-does not assert structural tamper detection, and requires manual hardware-HSM signing
-before any Section 65B certification claim.
+This output is an unsigned raw-digest manifest (SHA-256 and BLAKE3) only. It is not an
+X.509 certificate, does not attest legal admissibility, and carries no CA or hardware-HSM signature.
 """
 
         return RawDigestManifest(

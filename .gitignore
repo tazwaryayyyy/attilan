@@ -1,5 +1,5 @@
 # ==============================================================================
-# ATTILAN PRODUCTION & EVIDENTIARY REPOSITORY GITIGNORE (STAGE D COMPLIANCE)
+# ATTILAN REPOSITORY GITIGNORE
 # ==============================================================================
 
 # ------------------------------------------------------------------------------
@@ -11,9 +11,8 @@
 *.key
 *.pem
 *.crt
+nginx/certs/*.pem
 !nginx/certs/README.md
-!nginx/certs/fullchain.pem
-!nginx/certs/privkey.pem
 
 # ------------------------------------------------------------------------------
 # 2. Python & Testing Environments

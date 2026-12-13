@@ -27,8 +27,9 @@ services:
       start_period: 5s
 
   minio_worm:
-    # Self-provisioning: entrypoint wrapper starts server, configures local
-    # WORM bucket + API user via built-in mc, then hands off to server.
+    # Distroless MinIO server image (no /bin/sh or mc binary inside).
+    # For a production freeze, replace `:latest` with an immutable `@sha256:...`
+    # digest obtained locally via `docker inspect` after pulling.
     image: cgr.dev/chainguard/minio:latest
     container_name: attilan_minio_worm
     restart: unless-stopped
@@ -37,34 +38,37 @@ services:
         aliases:
           - minio-worm
           - minio_worm
-    entrypoint: ["/usr/bin/sh", "/minio-entrypoint.sh"]
+    command: ["server", "/data", "--console-address", ":9001"]
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:?set MINIO_ROOT_USER in .env}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env}
-      MINIO_EVIDENCE_BUCKET: ${MINIO_EVIDENCE_BUCKET:?set MINIO_EVIDENCE_BUCKET in .env}
-      MINIO_API_USER: ${MINIO_API_USER:-attilan_api}
-      MINIO_API_PASSWORD: ${MINIO_API_PASSWORD:?set MINIO_API_PASSWORD in .env}
     volumes:
       - minio_data:/data
-      - ./minio/minio-entrypoint.sh:/minio-entrypoint.sh:ro
-    healthcheck:
-      test: ["CMD", "mc", "ready", "local"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
-      start_period: 15s
 
   minio_setup:
-    # Thin sentinel: waits for minio_worm to become healthy, then exits 0.
-    image: cgr.dev/chainguard/minio:latest
+    # One-shot WORM initialization container using Chainguard's minio-client dev variant
+    # (includes both `mc` and `/bin/sh` to wait on minio-worm and fail closed).
+    # For a production freeze, replace `:latest-dev` with an immutable `@sha256:...`
+    # digest obtained locally via `docker inspect` after pulling.
+    image: cgr.dev/chainguard/minio-client:latest-dev
     container_name: attilan_minio_setup
     restart: "no"
     networks:
       - attilan_net
     depends_on:
       minio_worm:
-        condition: service_healthy
-    entrypoint: ["/usr/bin/sh", "-c", "echo 'MinIO WORM ready and provisioned.'; exit 0"]
+        condition: service_started
+    entrypoint: ["/bin/sh", "/minio-entrypoint.sh"]
+    environment:
+      MINIO_ENDPOINT_URL: http://minio-worm:9000
+      MC_CONFIG_DIR: /tmp/.mc
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?set MINIO_ROOT_USER in .env}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env}
+      MINIO_EVIDENCE_BUCKET: ${MINIO_EVIDENCE_BUCKET:?set MINIO_EVIDENCE_BUCKET in .env}
+      MINIO_API_USER: ${MINIO_API_USER:-attilan_api}
+      MINIO_API_PASSWORD: ${MINIO_API_PASSWORD:?set MINIO_API_PASSWORD in .env}
+    volumes:
+      - ./minio/minio-entrypoint.sh:/minio-entrypoint.sh:ro
 
   fastapi_engine:
     build:
@@ -81,7 +85,7 @@ services:
     user: "10001:10001"
     read_only: true
     tmpfs:
-      - /tmp:uid=10001,gid=10001,mode=0700
+      - /tmp:uid=10001,gid=10001,mode=0700,size=64m
     cap_drop: ["ALL"]
     security_opt: ["no-new-privileges:true"]
     depends_on:

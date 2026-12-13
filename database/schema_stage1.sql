@@ -1,5 +1,7 @@
--- Attilan: High-Assurance Criminal Intelligence & Evidence Integrity Platform
--- Stage 1: Database Initialization, Cryptographic Ledger, and Row-Level Security
+-- Attilan: Exploratory Provenance & Sequential Hash-Chain Ledger Prototype
+-- Stage 1: Database Initialization, Sequential Hash-Chain Ledger, and Row-Level Security
+-- Note: `audit_merkle_ledger` is a legacy table name; it stores a linear SHA-256
+-- sequential hash chain and does not construct Merkle trees.
 -- Targeted Engine: PostgreSQL 17 + PostGIS + pgcrypto
 
 \set ON_ERROR_STOP on
@@ -122,7 +124,7 @@ DO $$ BEGIN
 END $$;
 
 --------------------------------------------------------------------------------
--- 2. Core Tables (res gotham.md Section 8.3 & Section 9)
+-- 2. Core Tables
 --------------------------------------------------------------------------------
 
 -- 2.1 Source Registry (Every single assertion must trace back here)
@@ -137,7 +139,7 @@ CREATE TABLE IF NOT EXISTS source_registry (
     sha256_hash CHAR(64) NOT NULL,
     blake3_hash CHAR(64) NOT NULL,
     uploaded_by_user_id UUID NOT NULL,
-    source_signature BYTEA, -- Cryptographic provider signature if available
+    source_signature BYTEA, -- Optional hex-decoded signature bytes (stored only; not verified)
     upload_status VARCHAR(64) NOT NULL DEFAULT 'UPLOAD_PENDING',
     source_verification_status VARCHAR(64) NOT NULL DEFAULT 'UNVERIFIED_SOURCE',
     CONSTRAINT unq_source_hash UNIQUE(sha256_hash)
@@ -614,13 +616,13 @@ END;
 $$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, app;
 
 --------------------------------------------------------------------------------
--- 4. Native Hard-Delete Prevention Triggers (Section 16: RT-02)
+-- 4. Native Hard-Delete Prevention Triggers (Threat RT-02, SECURITY.md)
 --------------------------------------------------------------------------------
 
 CREATE OR REPLACE FUNCTION enforce_criminal_events_soft_tombstone()
 RETURNS TRIGGER AS $$
 BEGIN
-    RAISE EXCEPTION 'EVIDENTIARY INTEGRITY VIOLATION: Hard DELETE on table criminal_events is prohibited by Section 9 Evidence Integrity Architecture. Soft-tombstone required (mutate is_superseded=TRUE with court justification).';
+    RAISE EXCEPTION 'EVIDENTIARY INTEGRITY VIOLATION: Hard DELETE on table criminal_events is prohibited. Soft-tombstone required (set is_superseded=TRUE with legal_justification).';
 END;
 $$ LANGUAGE plpgsql;
 
@@ -654,13 +656,13 @@ CREATE TRIGGER trg_protect_audit_ledger
     FOR EACH ROW EXECUTE FUNCTION protect_audit_ledger();
 
 --------------------------------------------------------------------------------
--- 5. Native TRUNCATE Prevention Triggers (Section 16: RT-02)
+-- 5. Native TRUNCATE Prevention Triggers (Threat RT-02, SECURITY.md)
 --------------------------------------------------------------------------------
 
 CREATE OR REPLACE FUNCTION block_table_truncate()
 RETURNS TRIGGER AS $$
 BEGIN
-    RAISE EXCEPTION 'PERMISSION DENIED: Table % is strictly append-only. Cannot truncate audit ledger or evidentiary records; TRUNCATE is prohibited under Evidence Integrity Architecture.', TG_TABLE_NAME;
+    RAISE EXCEPTION 'PERMISSION DENIED: Table % is strictly append-only; TRUNCATE is prohibited.', TG_TABLE_NAME;
 END;
 $$ LANGUAGE plpgsql;
 
@@ -680,7 +682,7 @@ CREATE TRIGGER trg_block_truncate_source_registry
     FOR EACH STATEMENT EXECUTE FUNCTION block_table_truncate();
 
 --------------------------------------------------------------------------------
--- 6. Native DROP TABLE Event Trigger (Threat Tier 3: Rogue DBA Defense)
+-- 6. Native DROP TABLE Event Trigger (Threat RT-02, SECURITY.md)
 --------------------------------------------------------------------------------
 
 CREATE OR REPLACE FUNCTION block_audit_drop_event()
@@ -691,7 +693,7 @@ BEGIN
     FOR obj IN SELECT * FROM pg_event_trigger_dropped_objects()
     LOOP
         IF obj.object_name IN ('audit_merkle_ledger', 'criminal_events', 'source_registry', 'entities', 'event_assertions', 'entity_edges') THEN
-            RAISE EXCEPTION 'PERMISSION DENIED: Dropping table % is prohibited by Section 9 Evidence Integrity Architecture.', obj.object_name;
+            RAISE EXCEPTION 'PERMISSION DENIED: Dropping protected ledger/evidence table % is prohibited.', obj.object_name;
         END IF;
     END LOOP;
 END;

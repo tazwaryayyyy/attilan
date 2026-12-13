@@ -44,9 +44,9 @@ class DisambiguationCandidate(BaseModel):
 
 class BengaliPhoneticEngine:
     """
-    Unicode Normalizer and Bengali Phonetic Encoder adhering to res gotham.md Section 8.4.
-    Adheres strictly to P0-04: Strips all name collapse dicts (e.g. মাহমুদ -> মোহাম্মদ).
-    Uses ONLY Unicode NFC normalization and regex punctuation stripping.
+    Unicode Normalizer and Bengali Phonetic Encoder.
+    Strips name-collapse dictionaries (e.g. Mahmud -> Mohammad) and uses
+    Unicode NFC normalization plus regex punctuation stripping.
     """
 
     @classmethod
@@ -89,8 +89,8 @@ class BengaliPhoneticEngine:
 
 class BengaliDisambiguationEvaluator:
     """
-    Evaluates entity ambiguity using the composite weight formula in Section 8.4:
-    Score = (Name_Phonetic_Sim * 0.35) + (Father_Name_Sim * 0.30) + 
+    Evaluates entity ambiguity using a weighted composite similarity score:
+    Score = (Name_Phonetic_Sim * 0.35) + (Father_Name_Sim * 0.30) +
             (Thana_Jurisdiction_Match * 0.20) + (Age_Proximity * 0.15)
     """
 

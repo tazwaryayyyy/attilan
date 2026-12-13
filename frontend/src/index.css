@@ -150,7 +150,7 @@ pre { overflow: auto; margin: 0; border: 1px solid #666; padding: 1rem; color: #
   font-size: .72rem;
   line-height: 1.55;
 }
-.panel-alert.catastrophic { color: #fff; border-left: 4px solid #D32F2F; background: #220b0b; }
+.panel-alert.warning-alert { color: #fff; border-left: 4px solid #D32F2F; background: #220b0b; }
 .panel-ok { margin: 0; padding: .85rem 1rem; color: #f4f4f1; font-size: .72rem; border-top: 1px solid #666; }
 .request-form.stacked { grid-template-columns: 1fr; border-bottom: 0; }
 .candidate-list { z-index: 1; list-style: none; margin: 0; padding: 0; }

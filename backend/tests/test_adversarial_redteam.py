@@ -1,14 +1,17 @@
-import os
-import uuid
+from contextlib import asynccontextmanager
+from datetime import date, datetime, timezone
+from difflib import SequenceMatcher
 import hashlib
 import logging
+import os
+from unittest.mock import AsyncMock, patch
+import uuid
+
+import asyncpg
+from httpx import ASGITransport, AsyncClient
 import pytest
 import pytest_asyncio
-import asyncpg
-from difflib import SequenceMatcher
-from httpx import ASGITransport, AsyncClient
 
-# Imports pointing to Attilan Application Layers
 from backend.app.main import app
 from backend.app.services.disambiguation import (
     BengaliDisambiguationEvaluator,
@@ -17,8 +20,7 @@ from backend.app.services.disambiguation import (
 )
 from backend.tests.conftest import auth_headers
 
-# Core connection string to your test PostgreSQL 17 DB containing Stage 1 Schema.
-# You must have your testing container active (e.g., POSTGRES_DB=attilan_test).
+# Core connection string to test PostgreSQL 17 DB containing Stage 1 Schema.
 TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL", "postgres://postgres:postgres@localhost:5432/attilan_test")
 
 
@@ -42,18 +44,28 @@ async def live_db_conn():
 
 
 # ==============================================================================
-# CLASS 1: TestRT01FabricatedLawfare (Section 16: RT-01)
+# CLASS 1: TestRT01UnverifiedIntakeQuarantine (Threat RT-01, SECURITY.md)
 # ==============================================================================
 @pytest.mark.asyncio
-class TestRT01FabricatedLawfare:
+class TestRT01UnverifiedFIRIntake:
     """
-    RT-01: Malicious user submits fabricated FIR alleging extortion/violence.
-    The lack of a judicial_validation_token must mathematically mandate UNVERIFIED_ALLEGATION state.
+    RT-01: Caller submits an FIR_REGISTRATION without a judicial_validation_token.
+    The endpoint must route the submission into quarantine_intake as UNVERIFIED_ALLEGATION.
     """
-    async def test_unverified_lawfare_fir_quarantine(self, caplog):
+
+    @patch("backend.app.routers.events.db_manager")
+    async def test_unverified_fir_quarantine(self, mock_db_manager, caplog):
         caplog.set_level(logging.WARNING)
         user_uuid = str(uuid.uuid4())
-        
+
+        mock_conn = AsyncMock()
+
+        @asynccontextmanager
+        async def mock_connection(**kwargs):
+            yield mock_conn
+
+        mock_db_manager.connection = mock_connection
+
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
             headers = auth_headers(uuid.UUID(user_uuid), ["criminal:write"])
@@ -67,61 +79,54 @@ class TestRT01FabricatedLawfare:
                 "district": "Khulna",
                 "event_date": "2026-09-15",
                 "primary_source_id": str(uuid.uuid4()),
-                "procedural_weight": "FIR_COGNIZANCE", # Attacker trying to spoof High-Level verification
-                "event_summary": "Fabricated allegation of syndicate extortion against political rival.",
-                "judicial_validation_token": None,  # The absent statutory token
+                "procedural_weight": "FIR_COGNIZANCE",
+                "event_summary": "Unverified allegation missing court registry token.",
+                "judicial_validation_token": None,
             }
-            
+
             resp = await client.post("/events/create", json=payload, headers=headers)
             assert resp.status_code == 201, f"Expected 201 Created but got {resp.status_code}"
-            
+
             data = resp.json()
-            
-            # MANDATE 1: System MUST overwrite the attacker's attempted 'FIR_COGNIZANCE' state.
-            assert data["procedural_weight"] == "UNVERIFIED_ALLEGATION", "FATAL: System accepted forged evidentiary weight."
+            assert data["procedural_weight"] == "UNVERIFIED_ALLEGATION"
             assert data["quarantined"] is True
-            
-            # MANDATE 2: Active incident tables must reject the payload ID
             assert data.get("active_event_id") is None
-            
-            # MANDATE 3: Threat audit uses the verified JWT subject, never the spoofed header.
+            assert mock_conn.execute.called
+            assert "INSERT INTO quarantine_intake" in mock_conn.execute.call_args.args[0]
+
             assert user_uuid in caplog.text
             assert spoofed_actor not in caplog.text
             assert data["actor_user_id"] == user_uuid
-            assert "SECURITY WARNING" in caplog.text
 
 
 # ==============================================================================
-# CLASS 2: TestRT02RogueDBADestructiveAction (Section 16: RT-02)
+# CLASS 2: TestRT02RogueDBADestructiveAction (Threat RT-02, SECURITY.md)
 # ==============================================================================
 @pytest.mark.asyncio
 class TestRT02RogueDBADestructiveAction:
     """
-    RT-02: LIVE EXECUTION TEST. A Rogue DBA / Threat Tier 3 executes raw SQL 
-    to TRUNCATE the sequential hash-chain ledger or hard-delete events.
-    This tests the Stage 1 DDL and RLS Database rules on the Postgres level, NOT MOCKS.
+    RT-02: LIVE EXECUTION TEST. Tests Stage 1 DDL and trigger protections against
+    direct TRUNCATE and DELETE statements on PostgreSQL.
     """
-    async def test_live_dba_truncate_audit_ledger_blocked(self, live_db_conn: asyncpg.Connection):
-        """Attempts direct TRUNCATE via active driver. PostgreSQL Engine MUST block it."""
-        with pytest.raises((asyncpg.exceptions.InsufficientPrivilegeError, asyncpg.exceptions.RaiseError)) as exc_info:
-            # DIRECT TERMINAL EXECUTION: Rogue DBA Attempt
-            await live_db_conn.execute("TRUNCATE TABLE audit_merkle_ledger CASCADE;")
-        
-        # We assert the exception originates strictly from PostgreSQL's C engine logic or Triggers
-        error_msg = str(exc_info.value).lower()
-        assert any(x in error_msg for x in ["permission denied", "prohibited", "cannot truncate", "append only"]), \
-            f"FATAL SECURITY FAILURE: Postgres accepted a TRUNCATE command on the audit ledger. Output: {error_msg}"
 
+    async def test_live_dba_truncate_audit_ledger_blocked(self, live_db_conn: asyncpg.Connection):
+        """Direct TRUNCATE on audit_merkle_ledger must be blocked by PostgreSQL triggers/privileges."""
+        with pytest.raises((asyncpg.exceptions.InsufficientPrivilegeError, asyncpg.exceptions.RaiseError)) as exc_info:
+            await live_db_conn.execute("TRUNCATE TABLE audit_merkle_ledger CASCADE;")
+
+        error_msg = str(exc_info.value).lower()
+        assert any(x in error_msg for x in ["permission denied", "prohibited", "cannot truncate", "append-only"]), (
+            f"Postgres accepted a TRUNCATE command on the audit ledger. Output: {error_msg}"
+        )
 
     async def test_live_dba_hard_delete_criminal_events_blocked(self, live_db_conn: asyncpg.Connection):
-        """Attempts direct DELETE on primary data table to verify cryptographic tombstone requirements."""
+        """Direct DELETE on criminal_events must be blocked by soft-tombstone trigger."""
         source_id = uuid.uuid4()
         user_id = uuid.uuid4()
         event_id = uuid.uuid4()
         sha256_dummy = hashlib.sha256(f"seed_rt02_{source_id}".encode("utf-8")).hexdigest()
         blake3_dummy = hashlib.sha256(f"seed_rt02_b3_{source_id}".encode("utf-8")).hexdigest()
 
-        # Seed valid underlying DB records via live_db_conn
         await live_db_conn.execute(
             """
             INSERT INTO source_registry (
@@ -148,36 +153,35 @@ class TestRT02RogueDBADestructiveAction:
 
         with pytest.raises((asyncpg.exceptions.InsufficientPrivilegeError, asyncpg.exceptions.RaiseError)) as exc_info:
             await live_db_conn.execute("DELETE FROM criminal_events WHERE event_id = $1;", event_id)
-            
+
         error_msg = str(exc_info.value).lower()
-        assert any(x in error_msg for x in ["permission denied", "soft-tombstone required", "evidentiary integrity violation"]), \
-            f"FATAL SECURITY FAILURE: System allowed hard data removal on criminal_events."
+        assert any(x in error_msg for x in ["permission denied", "soft-tombstone required", "evidentiary integrity violation"]), (
+            "System allowed hard data removal on criminal_events."
+        )
 
 
 # ==============================================================================
-# CLASS 3: TestRT03TransliterationCollision (Section 16: RT-03)
+# CLASS 3: TestRT03TransliterationCollision (Threat RT-03, SECURITY.md)
 # ==============================================================================
 @pytest.mark.asyncio
 class TestRT03TransliterationCollision:
     """
-    RT-03: System evaluates closely transliterated Bengali naming overlap.
-    Logic enforces QUEUE evaluation ONLY to avoid mass data cross-contamination.
+    RT-03: Closely transliterated Bengali naming overlap routes to human queue only.
     """
+
     async def test_transliteration_collision_routing(self):
         name_1 = "Qazi Rashidul"
         name_2 = "Kazi Rashidul"
-        
-        # Phonetic Core Eval
+
         hash_1 = BengaliPhoneticEngine.generate_phonetic_hash(name_1)
         hash_2 = BengaliPhoneticEngine.generate_phonetic_hash(name_2)
         similarity = SequenceMatcher(None, hash_1, hash_2).ratio()
-        
+
         assert similarity >= 0.80, f"Phonetic baseline engine failure. Expected >=0.80, got {similarity}"
 
         uuid_a = str(uuid.uuid4())
         uuid_b = str(uuid.uuid4())
-        
-        # Resolution Queue Processing
+
         candidate = BengaliDisambiguationEvaluator.evaluate_pair(
             target_entity_id=uuid_a,
             name_bn_1="কাজী রাশিদুল",
@@ -192,21 +196,21 @@ class TestRT03TransliterationCollision:
             age_2=36,
         )
 
-        # STRICT PROTOCOL: Auto merges are structurally impossible for human profiles
-        assert candidate.action == "ROUTE_TO_QUEUE", "SYSTEM COMPROMISE: Failure to mandate human queue adjudication."
+        assert candidate.action == "ROUTE_TO_QUEUE"
         assert candidate.action != "AUTO_MERGE"
-        assert uuid_a != uuid_b, "CRITICAL DANGER: Variables internally crossed, distinct UUID tracking lost."
+        assert uuid_a != uuid_b
 
 
 # ==============================================================================
-# CLASS 4: TestRT04FalseIdentityMerge (Section 16: RT-04)
+# CLASS 4: TestRT04FalseIdentityMerge (Threat RT-04, SECURITY.md)
 # ==============================================================================
 @pytest.mark.asyncio
 class TestRT04FalseIdentityMerge:
     """
-    RT-04: Analyst tests matching individuals. The engine identifies explicit
-    divergence tags ('thana', 'father_name_bn') blocking the candidate recommendation entirely.
+    RT-04: Divergent personal attributes block candidate recommendation; manual
+    resolution creates a SAME_AS edge without mutating underlying entity nodes.
     """
+
     async def test_divergent_identity_merge_blocked(self):
         candidate = BengaliDisambiguationEvaluator.evaluate_pair(
             target_entity_id=str(uuid.uuid4()),
@@ -222,14 +226,10 @@ class TestRT04FalseIdentityMerge:
             age_2=31,
         )
 
-        assert candidate.action == "BLOCKED_DIVERGENCE", "CRITICAL ERROR: Failed to block clearly distinct personal divergence flags."
+        assert candidate.action == "BLOCKED_DIVERGENCE"
         assert "father_name" in str(candidate.divergence_flags)
 
     async def test_manual_override_never_mutates_source_node(self, live_db_conn: asyncpg.Connection):
-        """
-        Final safety execution. Using active DB, verify manual merge commit_same_as_link
-        constructs edge row tracking exclusively WITHOUT mutating original person table state.
-        """
         e_uuid_1 = str(uuid.uuid4())
         e_uuid_2 = str(uuid.uuid4())
         source_doc = str(uuid.uuid4())
@@ -238,7 +238,6 @@ class TestRT04FalseIdentityMerge:
         doc_sha = hashlib.sha256(f"seed_rt04_{source_doc}".encode("utf-8")).hexdigest()
         doc_blake = hashlib.sha256(f"seed_rt04_b3_{source_doc}".encode("utf-8")).hexdigest()
 
-        # Seed requisite source document record
         await live_db_conn.execute(
             """
             INSERT INTO source_registry (
@@ -252,7 +251,6 @@ class TestRT04FalseIdentityMerge:
             uuid.UUID(user_uuid),
         )
 
-        # Seed both target entities into entities table
         await live_db_conn.execute(
             """
             INSERT INTO entities (
@@ -265,17 +263,15 @@ class TestRT04FalseIdentityMerge:
             uuid.UUID(e_uuid_2),
         )
 
-        # Simulating Authorized multi-sig completion
         result = await commit_same_as_link(
-            conn=live_db_conn, # Pass REAL live connection
+            conn=live_db_conn,
             entity_a_id=e_uuid_1,
             entity_b_id=e_uuid_2,
             source_document_id=source_doc,
             primary_authenticated_user_id=str(uuid.uuid4()),
             secondary_authenticated_user_id=str(uuid.uuid4()),
-            contextual_label="MANUAL_MERGE_OFFICER_AUTHORIZED"
+            contextual_label="MANUAL_MERGE_OFFICER_AUTHORIZED",
         )
-        
-        # Evidence assertion
-        assert result["nodes_deleted"] == 0, "DATA TAMPERING OCCURRED: Engine purged independent entity history."
+
+        assert result["nodes_deleted"] == 0
         assert result["relationship_type"] == "SAME_AS"

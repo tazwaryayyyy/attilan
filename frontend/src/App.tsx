@@ -53,19 +53,19 @@ export default function App() {
       <div className="boundary-watermark boundary-watermark-b" aria-hidden="true">{BOUNDARY_WATERMARK}</div>
 
       <header className="masthead">
-        <p>ATTILAN / CONTROLLED INTELLIGENCE LEDGER</p>
-        <p>TERMINAL 01 · RAW DIGEST VERIFICATION ONLY</p>
+        <p>ATTILAN / EXPLORATORY PROVENANCE LEDGER</p>
+        <p>TERMINAL 01 · UNSIGNED RAW DIGEST INSPECTION</p>
       </header>
 
       <section className="forensic-grid" aria-labelledby="page-title">
-        <div className="evidence-marker">A-65B</div>
+        <div className="evidence-marker">RAW</div>
         <div>
           <p className="eyebrow">EPISTEMIC BOUNDARY</p>
           <h1 id="page-title">UNSIGNED DIGEST<br />INSPECTION</h1>
         </div>
         <p className="scope-note">
-          No certificate is constructed in this client. A gateway response can expose only raw SHA-256 and BLAKE3
-          values. Hardware-HSM certification remains external to this interface.
+          No X.509 certificate or HSM signature is constructed in this client. The gateway returns an unsigned
+          raw SHA-256 and BLAKE3 digest manifest verified against stored object bytes.
         </p>
       </section>
 

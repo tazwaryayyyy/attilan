@@ -1,4 +1,5 @@
 from datetime import date
+import logging
 from typing import Optional
 import uuid
 
@@ -9,12 +10,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from backend.app.database import db_manager
 from backend.app.auth import AuthenticatedUser, require_clearance
 
-router = APIRouter(prefix="/events", tags=["Documented Criminal Events & Soft-Tombstoning"])
-
-
-import logging
-
-logger = logging.getLogger("attilan.adversarial")
+router = APIRouter(prefix="/events", tags=["Documented Events & Soft-Tombstoning"])
+logger = logging.getLogger("attilan.events")
 
 
 class EventCreateRequest(BaseModel):
@@ -42,11 +39,11 @@ class SoftTombstoneRequest(BaseModel):
 
     legal_justification: str = Field(
         ...,
-        description="Statutory legal citation (e.g. 'Certified Court Judgment: Criminal Revision No. 45/2026, Khulna Sessions Court')",
+        description="Citation for superseding record (e.g. 'Certified Court Judgment: Criminal Revision No. 45/2026')",
     )
     court_order_source_id: uuid.UUID = Field(
         ...,
-        description="UUID of the certified court order or judgment in source_registry",
+        description="UUID of the court order source in source_registry",
     )
     new_event_type: str = Field(default="JUDICIAL_VERDICT")
     new_procedural_weight: str = Field(
@@ -73,18 +70,17 @@ async def create_event(
     request: Request,
     current_user: AuthenticatedUser = Depends(require_clearance("criminal:write")),
 ):
-    """Creates a new criminal event linked to an authenticated source with mandatory quarantine intake."""
+    """Create a documented event linked to an authenticated source with quarantine intake."""
     actor_id = current_user.user_id
     client_ip = request.client.host if request.client else "127.0.0.1"
 
-    # Caller CANNOT directly dictate or submit judicial status
+    # Callers cannot directly submit adjudicated judicial statuses on intake.
     if payload.procedural_weight in ("JUDICIAL_CONVICTION", "JUDICIAL_ACQUITTAL"):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="CALLER_EVIDENTIARY_BYPASS_PROHIBITED: Callers cannot directly assert judicial status (JUDICIAL_CONVICTION or JUDICIAL_ACQUITTAL). Judicial status requires certified court order transition.",
+            detail="CALLER_EVIDENTIARY_BYPASS_PROHIBITED: Callers cannot directly assert judicial status (JUDICIAL_CONVICTION or JUDICIAL_ACQUITTAL). Judicial status requires a superseding court order transition.",
         )
 
-    # Parse judicial validation token if provided
     token_uuid: Optional[uuid.UUID] = None
     if payload.judicial_validation_token:
         try:
@@ -94,12 +90,12 @@ async def create_event(
 
     quarantine_id = uuid.uuid4()
 
-    # Unverified FIR missing authenticated District Court registry token integration is quarantined immediately
+    # Unverified FIR missing a registry validation token must be durably quarantined (fail closed on DB errors).
     if payload.event_type.upper() == "FIR_REGISTRATION" and not token_uuid:
         logger.warning(
-            f"SECURITY WARNING [RT-01]: Fabricated lawfare FIR injection blocked for user {actor_id}. "
-            f"Case '{payload.parent_case_number}' failed CMM/CJM registry cross-check. "
-            f"Payload routed to quarantine as UNVERIFIED_ALLEGATION."
+            "Quarantined unverified FIR_REGISTRATION for actor %s: missing registry token (case '%s').",
+            actor_id,
+            payload.parent_case_number,
         )
         try:
             async with db_manager.connection(
@@ -123,11 +119,14 @@ async def create_event(
                     payload.event_date,
                     payload.primary_source_id,
                     payload.event_summary,
-                    "Submission quarantined: Unverified FIR missing authenticated District Court token integration.",
+                    "Submission quarantined: Unverified FIR missing court registry token.",
                     actor_id,
                 )
-        except (OSError, asyncpg.PostgresError) as db_err:
-            logger.warning(f"Offline testing mode: Database unavailable for quarantine persistence ({db_err}).")
+        except (OSError, asyncpg.PostgresError, RuntimeError) as db_err:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="QUARANTINE PERSISTENCE FAILED: Database unavailable; unverified event rejected.",
+            ) from db_err
 
         return {
             "quarantine_id": quarantine_id,
@@ -137,7 +136,7 @@ async def create_event(
             "procedural_weight": "UNVERIFIED_ALLEGATION",
             "quarantined": True,
             "actor_user_id": str(actor_id),
-            "message": "Submission quarantined: Unverified FIR missing verified District Court registry token.",
+            "message": "Submission quarantined: Unverified FIR missing verified court registry token.",
         }
 
     async with db_manager.connection(
@@ -145,7 +144,6 @@ async def create_event(
         actor_clearances=current_user.clearances,
         client_ip=client_ip,
     ) as conn:
-        # Check authenticated court token integration without prefix hacks
         is_court_token_valid = False
         if token_uuid:
             court_token_rec = await conn.fetchrow(
@@ -157,9 +155,9 @@ async def create_event(
 
         if payload.event_type.upper() == "FIR_REGISTRATION" and not is_court_token_valid:
             logger.warning(
-                f"SECURITY WARNING [RT-01]: Fabricated lawfare FIR injection blocked for user {actor_id}. "
-                f"Case '{payload.parent_case_number}' failed CMM/CJM registry cross-check. "
-                f"Payload routed to quarantine as UNVERIFIED_ALLEGATION."
+                "Quarantined unverified FIR_REGISTRATION for actor %s: invalid court token (case '%s').",
+                actor_id,
+                payload.parent_case_number,
             )
             await conn.execute(
                 """
@@ -177,7 +175,7 @@ async def create_event(
                 payload.event_date,
                 payload.primary_source_id,
                 payload.event_summary,
-                "Submission quarantined: Unverified FIR missing authenticated District Court token integration.",
+                "Submission quarantined: Unverified FIR missing court registry token.",
                 actor_id,
             )
             return {
@@ -188,10 +186,10 @@ async def create_event(
                 "procedural_weight": "UNVERIFIED_ALLEGATION",
                 "quarantined": True,
                 "actor_user_id": str(actor_id),
-                "message": "Submission quarantined: Unverified FIR missing verified District Court registry token.",
+                "message": "Submission quarantined: Unverified FIR missing verified court registry token.",
             }
 
-        # The route inserts into quarantine_intake first for every intake
+        # Record intake in quarantine_intake prior to active event insertion.
         await conn.execute(
             """
             INSERT INTO quarantine_intake (
@@ -213,7 +211,6 @@ async def create_event(
             actor_id,
         )
 
-        # Check primary_source_id in source_registry
         source_rec = await conn.fetchrow(
             "SELECT source_id, source_type FROM source_registry WHERE source_id = $1",
             payload.primary_source_id,
@@ -224,7 +221,6 @@ async def create_event(
                 detail="Referenced primary_source_id not found in Source Registry.",
             )
 
-        # To transition to a judicial status, primary_source_id must mathematically map to source_type = 'COURT_ORDER'
         if payload.procedural_weight in ("JUDICIAL_CONVICTION", "JUDICIAL_ACQUITTAL"):
             if source_rec["source_type"] != "COURT_ORDER":
                 raise HTTPException(
@@ -264,13 +260,10 @@ async def tombstone_and_supersede_event(
     current_user: AuthenticatedUser = Depends(require_clearance("criminal:write")),
 ) -> TombstoneResponse:
     """
-    Controlled Correction & Cryptographic Soft-Tombstoning Controller:
-    Adheres strictly to res gotham.md Section 9.2:
-    1. Fetches current V1 event (must be active and not already superseded).
-    2. Writes active V2 event record into criminal_events pointing to new court source.
-    3. Mutates V1 record to is_superseded = TRUE, links superseded_by_event_id = V2_UUID,
-       and records legal_justification text.
-    4. Triggers on criminal_events append sequential hash-chain leaves for both records.
+    Soft-tombstone an existing event and record a superseding V2 event:
+    1. Lock current V1 event (must exist and not already be superseded).
+    2. Insert active V2 event pointing to a COURT_ORDER source.
+    3. Invoke supersede_criminal_event(...) atomically to mark V1 superseded.
     """
     actor_id = current_user.user_id
     client_ip = request.client.host if request.client else "127.0.0.1"
@@ -281,7 +274,6 @@ async def tombstone_and_supersede_event(
         client_ip=client_ip,
     ) as conn:
         async with conn.transaction():
-            # 1. Fetch existing V1 record
             v1_row = await conn.fetchrow(
                 """
                 SELECT event_id, parent_case_number, thana_jurisdiction, district,
@@ -304,7 +296,6 @@ async def tombstone_and_supersede_event(
                     detail="This event record has already been soft-tombstoned and superseded.",
                 )
 
-            # Verify court order source exists and has source_type = 'COURT_ORDER'
             court_source = await conn.fetchrow(
                 "SELECT source_id, source_type FROM source_registry WHERE source_id = $1 AND source_type = 'COURT_ORDER'",
                 payload.court_order_source_id,
@@ -315,7 +306,6 @@ async def tombstone_and_supersede_event(
                     detail="Referenced court order source_id must exist in Source Registry with source_type = 'COURT_ORDER'.",
                 )
 
-            # 2. Insert active V2 event row
             v2_event_id = uuid.uuid4()
             insert_v2_sql = """
                 INSERT INTO criminal_events (
@@ -344,28 +334,13 @@ async def tombstone_and_supersede_event(
                 payload.new_event_summary,
             )
 
-            # 3. Soft-tombstone V1 record via atomic supersede_criminal_event function
-            try:
-                await conn.execute(
-                    "SELECT supersede_criminal_event($1, $2, $3)",
-                    event_id,
-                    v2_event_id,
-                    payload.legal_justification,
-                )
-            except Exception:
-                update_v1_sql = """
-                    UPDATE criminal_events
-                    SET is_superseded = TRUE,
-                        superseded_by_event_id = $1,
-                        legal_justification = $2
-                    WHERE event_id = $3;
-                """
-                await conn.execute(
-                    update_v1_sql,
-                    v2_event_id,
-                    payload.legal_justification,
-                    event_id,
-                )
+            # Call the database procedure directly without masking DB errors or trigger invariants.
+            await conn.execute(
+                "SELECT supersede_criminal_event($1, $2, $3)",
+                event_id,
+                v2_event_id,
+                payload.legal_justification,
+            )
 
             return TombstoneResponse(
                 superseded_v1_event_id=event_id,
@@ -376,4 +351,3 @@ async def tombstone_and_supersede_event(
                 active_procedural_weight=payload.new_procedural_weight,
                 message="Record successfully soft-tombstoned. Historical V1 preserved in audit trail with legal justification; V2 is now the active state.",
             )
-

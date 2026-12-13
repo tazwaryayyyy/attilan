@@ -37,15 +37,42 @@ class MinioWORMStorage:
         Ensures the WORM bucket exists with Object Locking enabled.
         Note: Object Lock must be configured at bucket creation time.
         """
+        if not self.bucket_name:
+            raise RuntimeError("MINIO_EVIDENCE_BUCKET is not configured.")
         try:
             if not self.client.bucket_exists(self.bucket_name):
                 self.client.make_bucket(
                     bucket_name=self.bucket_name,
                     object_lock=True,
                 )
-        except S3Error as e:
-            # If already created or requires specific privilege, log
-            pass
+        except S3Error as exc:
+            if exc.code in ("BucketAlreadyOwnedByYou", "BucketAlreadyExists"):
+                return
+            raise
+
+    def verify_worm_compliance(self) -> dict[str, object]:
+        """Verify bucket existence, Object Lock configuration, and active COMPLIANCE retention."""
+        if not self.bucket_name:
+            raise RuntimeError("MINIO_EVIDENCE_BUCKET is not configured.")
+        if not self.client.bucket_exists(self.bucket_name):
+            raise RuntimeError(f"MinIO bucket '{self.bucket_name}' not found")
+
+        lock_config = self.client.get_object_lock_config(self.bucket_name)
+        if lock_config is None:
+            raise RuntimeError(f"Object Lock configuration missing on bucket '{self.bucket_name}'")
+
+        mode = getattr(lock_config, "mode", None)
+        if mode != COMPLIANCE:
+            raise RuntimeError(
+                f"Bucket '{self.bucket_name}' lacks active COMPLIANCE default retention (mode={mode!r})"
+            )
+
+        return {
+            "object_lock_enabled": True,
+            "retention_mode": mode,
+            "duration": getattr(lock_config, "duration", None),
+            "duration_unit": getattr(lock_config, "duration_unit", None),
+        }
 
     def upload_evidence(
         self,
@@ -84,7 +111,8 @@ class MinioWORMStorage:
 
     def get_object(self, object_name: str) -> BinaryIO:
         """Retrieves read stream for a stored evidence object."""
-        response = self.client.get_object(self.bucket_name, object_name)
+        safe_object_name = self._normalize_object_name(object_name)
+        response = self.client.get_object(self.bucket_name, safe_object_name)
         return response
 
     def attempt_delete_object(self, object_name: str) -> bool:
@@ -92,7 +120,8 @@ class MinioWORMStorage:
         Attempts to delete an object. Under WORM compliance mode,
         this will raise an S3Error indicating ObjectLockConfiguration or AccessDenied.
         """
-        self.client.remove_object(self.bucket_name, object_name)
+        safe_object_name = self._normalize_object_name(object_name)
+        self.client.remove_object(self.bucket_name, safe_object_name)
         return True
 
 

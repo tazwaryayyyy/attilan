@@ -2,15 +2,47 @@ import hashlib
 from typing import Optional
 import uuid
 
+from blake3 import blake3
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import PlainTextResponse
+from minio.error import S3Error
 
 from backend.app.database import db_manager
 from backend.app.auth import AuthenticatedUser, require_clearance
 from backend.app.services.cert_builder import DigestManifestGenerator, RawDigestManifest
 from backend.app.services.storage import storage_service
 
-router = APIRouter(prefix="/export", tags=["Section 65B(4) Evidence Export Engine"])
+router = APIRouter(prefix="/export", tags=["Raw Digest Manifest Export"])
+
+
+def _parse_s3_uri(storage_uri: str, expected_bucket: str) -> str:
+    if not storage_uri or not storage_uri.startswith("s3://"):
+        raise HTTPException(
+            status_code=status.HTTP_412_PRECONDITION_FAILED,
+            detail="INVALID STORAGE URI: Expected 's3://<bucket>/<object_key>'.",
+        )
+    bucket_and_key = storage_uri[len("s3://"):]
+    bucket, sep, object_key = bucket_and_key.partition("/")
+    if not bucket or sep != "/" or not object_key or object_key.startswith("/"):
+        raise HTTPException(
+            status_code=status.HTTP_412_PRECONDITION_FAILED,
+            detail="INVALID STORAGE URI: Missing bucket or object key.",
+        )
+    if not expected_bucket or bucket != expected_bucket:
+        raise HTTPException(
+            status_code=status.HTTP_412_PRECONDITION_FAILED,
+            detail="STORAGE BUCKET MISMATCH: Object URI bucket does not match configured evidence bucket.",
+        )
+    return object_key
+
+
+def _close_stream(stream_obj: object) -> None:
+    close_fn = getattr(stream_obj, "close", None)
+    if callable(close_fn):
+        close_fn()
+    release_fn = getattr(stream_obj, "release_conn", None)
+    if callable(release_fn):
+        release_fn()
 
 
 @router.get("/certificate/{source_id}", response_model=RawDigestManifest)
@@ -21,8 +53,9 @@ async def generate_raw_digest_manifest(
     current_user: AuthenticatedUser = Depends(require_clearance("evidence:export")),
 ):
     """
-    Returns an unsigned raw-digest manifest. It is not a Section 65B certificate
-    and contains no claim of CA/HSM signing or structural tamper verification.
+    Returns an unsigned raw-digest manifest (SHA-256 and BLAKE3).
+    Legacy route path retained for API compatibility; output is not an X.509
+    certificate and carries no CA or hardware-HSM signature.
     """
     client_ip = request.client.host if request.client else "127.0.0.1"
 
@@ -60,33 +93,68 @@ async def generate_raw_digest_manifest(
         if upload_status and upload_status not in ("STORED_COMPLIANCE_LOCK", "UPLOAD_PENDING"):
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail="DATA UNAVAILABLE: Entity void or incomplete payload durability mapping.",
+                detail="DATA UNAVAILABLE: Incomplete payload durability status.",
             )
 
-        # 1b. P1-6: Verify bytes hashes by streaming chunks from storage layer and recalculating SHA-256
-        storage_uri = source_row.get("storage_uri") or ""
-        if storage_uri.startswith("s3://"):
-            try:
-                uri_parts = storage_uri.replace("s3://", "", 1).split("/", 1)
-                if len(uri_parts) == 2:
-                    object_key = uri_parts[1]
-                    stream_obj = storage_service.get_object(object_key)
-                    if stream_obj:
-                        recalc_sha = hashlib.sha256()
-                        while chunk := stream_obj.read(65536):
-                            recalc_sha.update(chunk)
-                        computed_hash = recalc_sha.hexdigest().lower()
-                        recorded_hash = str(source_row.get("sha256_hash", "")).strip().lower()
-                        if recorded_hash and computed_hash != recorded_hash:
-                            raise HTTPException(
-                                status_code=status.HTTP_412_PRECONDITION_FAILED,
-                                detail="CRYPTOGRAPHIC ATTESTATION FAILED: Runtime stream hash mismatch against ledger.",
-                            )
-            except HTTPException:
-                raise
-            except Exception:
-                # Storage connectivity failure or test mock fallback
-                pass
+        # 1b. Fail-closed stream verification: require valid S3 URI, retrieve blob,
+        # and recalculate BOTH SHA-256 and BLAKE3 before emitting manifest.
+        storage_uri = str(source_row.get("storage_uri") or "")
+        object_key = _parse_s3_uri(storage_uri, storage_service.bucket_name)
+
+        try:
+            stream_obj = storage_service.get_object(object_key)
+        except S3Error as exc:
+            if exc.code in ("NoSuchKey", "NoSuchBucket", "NoSuchObject"):
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="OBJECT MISSING: Evidence payload not found in object storage.",
+                ) from exc
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=f"STORAGE ERROR: Failed to retrieve evidence object ({exc.code}).",
+            ) from exc
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="STORAGE UNAVAILABLE: Unable to verify evidence object bytes.",
+            ) from exc
+
+        if stream_obj is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="OBJECT MISSING: Storage returned an empty object handle.",
+            )
+
+        recalc_sha = hashlib.sha256()
+        recalc_blake3 = blake3()
+        try:
+            while chunk := stream_obj.read(65536):
+                recalc_sha.update(chunk)
+                recalc_blake3.update(chunk)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="STORAGE READ FAILURE: Stream interrupted while verifying object digests.",
+            ) from exc
+        finally:
+            _close_stream(stream_obj)
+
+        computed_sha256 = recalc_sha.hexdigest().lower()
+        computed_blake3 = recalc_blake3.hexdigest().lower()
+        recorded_sha256 = str(source_row.get("sha256_hash") or "").strip().lower()
+        recorded_blake3 = str(source_row.get("blake3_hash") or "").strip().lower()
+
+        if not recorded_sha256 or not recorded_blake3:
+            raise HTTPException(
+                status_code=status.HTTP_412_PRECONDITION_FAILED,
+                detail="DIGEST METADATA MISSING: Registry row lacks SHA-256 or BLAKE3 digest.",
+            )
+
+        if computed_sha256 != recorded_sha256 or computed_blake3 != recorded_blake3:
+            raise HTTPException(
+                status_code=status.HTTP_412_PRECONDITION_FAILED,
+                detail="DIGEST VERIFICATION FAILED: Retrieved object SHA-256 or BLAKE3 does not match registry.",
+            )
 
         # 2. Fetch corresponding sequential hash-chain ledger entry.
         ledger_row = await conn.fetchrow(
@@ -100,9 +168,7 @@ async def generate_raw_digest_manifest(
             source_id,
         )
 
-        # 3. Mandatory audit logging: write SENSITIVE_EXPORT event to sequential audit ledger
-        # P1-6 REMEDIATION: Audit insert MUST succeed before export data is returned.
-        # Fail-open `except: pass` pattern is categorically prohibited.
+        # 3. Mandatory audit logging: write SENSITIVE_EXPORT event to sequential audit ledger.
         try:
             await conn.execute(
                 "SELECT log_sensitive_export_audit('source_registry', $1, $2)",

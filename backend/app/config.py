@@ -7,6 +7,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     PROJECT_NAME: str = "Attilan"
     ENVIRONMENT: str = "production"
+    ALLOW_DEGRADED_STARTUP: bool = Field(default=False)
 
     # Empty values intentionally fail closed at connection/authentication time.
     # No development credentials are embedded in application code.
@@ -17,6 +18,7 @@ class Settings(BaseSettings):
     MINIO_SECURE: bool = Field(default=True)
     MINIO_EVIDENCE_BUCKET: str = Field(default="")
     MINIO_RETENTION_YEARS: int = Field(default=10, ge=1)
+    MAX_UPLOAD_BYTES: int = Field(default=10 * 1024 * 1024, ge=1)
 
     JWT_SECRET_KEY: str = Field(default="")
     JWT_ALGORITHM: str = Field(default="HS256")

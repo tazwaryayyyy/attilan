@@ -1,5 +1,7 @@
 from contextlib import asynccontextmanager
+import logging
 from typing import AsyncGenerator
+
 from fastapi import FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -8,23 +10,25 @@ from backend.app.database import db_manager
 from backend.app.routers import entity, events, export, ingest
 from backend.app.services.storage import storage_service
 
+logger = logging.getLogger("attilan.app")
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
-    # Lifespan startup
     try:
         await db_manager.connect()
-    except Exception as e:
-        # Allow running in testing/offline mock environments
-        print(f"Warning: Database connection could not be established on startup: {e}")
+    except Exception as exc:
+        if not settings.ALLOW_DEGRADED_STARTUP:
+            logger.critical("Database connection failed during startup: %s", exc)
+            raise RuntimeError("Startup aborted: PostgreSQL connection failed") from exc
+        logger.warning("ALLOW_DEGRADED_STARTUP=true: starting without initial PostgreSQL pool (%s)", exc)
     yield
-    # Lifespan shutdown
     await db_manager.disconnect()
 
 
 app = FastAPI(
     title=settings.PROJECT_NAME,
-    description="Criminal Intelligence & Evidence Integrity Platform (Evidence Act 2022 Compliant)",
+    description="Exploratory local-first provenance and sequential hash-chain ledger prototype.",
     version="1.0.0",
     lifespan=lifespan,
 )
@@ -46,12 +50,13 @@ app.include_router(export.router)
 
 @app.get("/health", tags=["System Health"])
 async def health_check():
-    """Rigorous dependency healthcheck verifying live Postgres and MinIO WORM subsystems."""
-    subsystem_status = {
+    """Verify PostgreSQL connectivity and MinIO WORM Object Lock + COMPLIANCE retention."""
+    subsystem_status: dict[str, str] = {
         "postgres": "DOWN",
         "minio": "DOWN",
     }
-    failures = []
+    failures: list[str] = []
+    worm_status: dict[str, object] | None = None
 
     # 1. PostgreSQL Ping Verification
     try:
@@ -61,17 +66,13 @@ async def health_check():
         subsystem_status["postgres"] = f"ERROR: {str(exc)}"
         failures.append(f"PostgreSQL ping failed: {str(exc)}")
 
-    # 2. MinIO WORM Storage Verification
+    # 2. MinIO WORM Storage & COMPLIANCE Retention Verification
     try:
-        bucket_exists = storage_service.client.bucket_exists(storage_service.bucket_name)
-        if bucket_exists:
-            subsystem_status["minio"] = "UP"
-        else:
-            subsystem_status["minio"] = "BUCKET_NOT_FOUND"
-            failures.append(f"MinIO bucket '{storage_service.bucket_name}' not found")
+        worm_status = storage_service.verify_worm_compliance()
+        subsystem_status["minio"] = "UP"
     except Exception as exc:
         subsystem_status["minio"] = f"ERROR: {str(exc)}"
-        failures.append(f"MinIO check failed: {str(exc)}")
+        failures.append(f"MinIO WORM verification failed: {str(exc)}")
 
     if failures:
         raise HTTPException(
@@ -86,7 +87,7 @@ async def health_check():
     return {
         "status": "OPERATIONAL",
         "platform": settings.PROJECT_NAME,
-        "compliance": "Evidence (Amendment) Act 2022 s.65B",
-        "storage": "MinIO WORM (Object Lock Enabled)",
+        "storage": "MinIO Object Lock (COMPLIANCE retention active)",
+        "worm": worm_status,
         "subsystems": subsystem_status,
     }

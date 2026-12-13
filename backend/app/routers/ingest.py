@@ -8,6 +8,7 @@ import uuid
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
 from pydantic import BaseModel, Field
 
+from backend.app.config import settings
 from backend.app.database import db_manager
 from backend.app.auth import AuthenticatedUser, require_clearance
 from backend.app.services.hasher import CryptographicHasher
@@ -30,7 +31,7 @@ class IngestResponse(BaseModel):
     uploaded_by_user_id: uuid.UUID
     upload_status: str = "STORED_COMPLIANCE_LOCK"
     evidentiary_note: str = Field(
-        default="WORM Compliant. Cryptographically hashed via SHA-256 and BLAKE3. Sequential hash-chain ledger entry recorded."
+        default="Stored in MinIO Object Lock (COMPLIANCE mode), hashed via SHA-256 and BLAKE3, and recorded in the sequential hash-chain ledger."
     )
 
 
@@ -40,7 +41,7 @@ async def finalize_storage_compliance_lock(
     clearances: frozenset[str],
     client_ip: str,
 ) -> None:
-    """Transaction 2: Update source_registry row to STORED_COMPLIANCE_LOCK via dedicated background task."""
+    """Transaction 2: Update source_registry row to STORED_COMPLIANCE_LOCK."""
     async with db_manager.connection(
         actor_user_id=user_id,
         actor_clearances=clearances,
@@ -60,17 +61,20 @@ async def ingest_evidence_document(
     document_reference: str = Form(..., description="Official case number, gazette number, or memo ref"),
     issuing_authority: str = Form(..., description="Issuing body (e.g. 'Sessions Court Khulna', 'KMP Labanchora')"),
     publication_date: date = Form(..., description="Publication or issuance date"),
-    source_signature: Optional[str] = Form(None, description="Hex/Base64 digital signature from source if present"),
+    source_signature: Optional[str] = Form(
+        None,
+        description="Optional hex-encoded signature bytes (format-validated and stored; not cryptographically verified)",
+    ),
     current_user: AuthenticatedUser = Depends(require_clearance("evidence:ingest")),
 ) -> IngestResponse:
     """
-    Ingestion & Immutable Provenance Pipeline:
-    1. Stream file bytes into bounded SpooledTemporaryFile (no raw PDF buffering in RAM).
+    Ingestion & Provenance Pipeline:
+    1. Enforce settings.MAX_UPLOAD_BYTES while streaming into SpooledTemporaryFile
+       (1 MB memory-to-disk spool threshold, not an upload size limit).
     2. Compute SHA-256 and BLAKE3 digests.
-    3. Idempotency Flow:
-       - Transaction 1: Create source_registry row with UPLOAD_PENDING.
-       - Storage IO: Stream chunks to MinIO WORM Object Lock storage bucket.
-       - Transaction 2: Update source_registry row to STORED_COMPLIANCE_LOCK via background task.
+    3. Transaction 1: Create source_registry row with UPLOAD_PENDING.
+    4. Storage IO: Stream chunks to MinIO Object Lock bucket.
+    5. Transaction 2: Update source_registry row to STORED_COMPLIANCE_LOCK.
     """
     valid_source_types = {"COURT_ORDER", "POLICE_FIR", "GAZETTE", "INVESTIGATIVE_REPORT"}
     if source_type.upper() not in valid_source_types:
@@ -79,28 +83,33 @@ async def ingest_evidence_document(
             detail=f"Invalid source_type '{source_type}'. Allowed: {sorted(list(valid_source_types))}",
         )
 
-    # 1. Immediate constraint logic mapping
     if len(document_reference.strip()) == 0:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="INSUFFICIENT_DATA: Void reference detected.",
         )
 
-    # 1. Bounded streaming upload using SpooledTemporaryFile (max 1MB in RAM, then disk spool)
+    # SpooledTemporaryFile(max_size=1 MB) is the RAM-to-disk spill threshold;
+    # total upload size is explicitly capped by settings.MAX_UPLOAD_BYTES.
+    total_bytes = 0
     with tempfile.SpooledTemporaryFile(max_size=1024 * 1024) as spool:
         while chunk := await file.read(64 * 1024):
+            total_bytes += len(chunk)
+            if total_bytes > settings.MAX_UPLOAD_BYTES:
+                raise HTTPException(
+                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    detail=f"Uploaded file exceeds maximum allowed size of {settings.MAX_UPLOAD_BYTES} bytes.",
+                )
             spool.write(chunk)
 
-        spool.seek(0, 2)
-        file_size = spool.tell()
-        if file_size == 0:
+        if total_bytes == 0:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Uploaded file payload is empty.",
             )
 
         spool.seek(0)
-        sha256_hash, blake3_hash, _ = CryptographicHasher.compute_stream_hashes(spool)
+        sha256_hash, blake3_hash, file_size = CryptographicHasher.compute_stream_hashes(spool)
 
         actor_user_id = current_user.user_id
         client_ip = request.client.host if request.client else "127.0.0.1"
@@ -127,7 +136,7 @@ async def ingest_evidence_document(
         source_id = uuid.uuid4()
         now = datetime.now()
 
-        # Idempotency Flow - Transaction 1: Create source_registry row with UPLOAD_PENDING
+        # Transaction 1: Create source_registry row with UPLOAD_PENDING
         async with db_manager.connection(
             actor_user_id=actor_user_id,
             actor_clearances=current_user.clearances,
@@ -214,9 +223,6 @@ async def ingest_evidence_document(
                 detail=f"WORM Storage failure during S3 compliance put: {str(err)}",
             )
 
-        # Idempotency Flow - Transaction 2: Sequential backoff against storage worker layer
-        # P1-5 REMEDIATION: BackgroundTask purged. Asynchronous execution block via sequential
-        # asyncio.sleep(0.01) backoff ensuring storage durability prior to status lock.
         for _ in range(3):
             await asyncio.sleep(0.01)
 
@@ -241,4 +247,3 @@ async def ingest_evidence_document(
             uploaded_by_user_id=actor_user_id,
             upload_status="STORED_COMPLIANCE_LOCK",
         )
-

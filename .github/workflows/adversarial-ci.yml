@@ -1,4 +1,4 @@
-name: Adversarial Red-Team & Evidentiary Integrity CI
+name: Adversarial Threat-Model & Integrity CI
 
 on:
   push:
@@ -10,8 +10,8 @@ permissions:
   contents: read
 
 jobs:
-  redteam-adversarial-gate:
-    name: Red-Team Constraint Enforcement (Section 16 Matrix)
+  threat-model-tests:
+    name: Adversarial Threat-Model Checks (SECURITY.md)
     runs-on: ubuntu-24.04
 
     services:
@@ -44,7 +44,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y postgresql-client
 
-      - name: Initialize Cryptographic Schema & Native C-Level DDL Triggers
+      - name: Initialize PostgreSQL Schema and Ledger Triggers
         env:
           PGPASSWORD: postgres
           API_WORKER_PASSWORD: ci_worker_password
@@ -57,15 +57,32 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r backend/requirements.txt
 
-      - name: Execute Adversarial Red-Team & Remediation Test Suite
+      - name: Execute Backend & Adversarial Test Suite
         env:
           TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/attilan_test
           DATABASE_URL: postgresql://api_worker_login:ci_worker_password@localhost:5432/attilan_test
           JWT_SECRET_KEY: ci_secret_key_testing_environment_only_12345
           JWT_ISSUER: attilan-test-issuer
           JWT_AUDIENCE: attilan-test-audience
-          APP_PRIVATE_SIGNING_KEY: ci_signing_key_testing_environment_only_1234567890
+          MINIO_EVIDENCE_BUCKET: attilan-evidence-test
           PYTHONPATH: .
         run: |
           pytest backend/tests/ -v --tb=short
 
+  frontend-build:
+    name: Frontend Typecheck & Vite Build
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install Frontend Dependencies & Build
+        run: |
+          npm --prefix frontend install
+          npm --prefix frontend run build

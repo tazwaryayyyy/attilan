@@ -171,7 +171,7 @@ export const RelationshipGraph: React.FC<RelationshipGraphProps> = ({
         </div>
       </header>
       {rejectedEdgesCount > 0 && (
-        <p className="panel-alert catastrophic">
+        <p className="panel-alert warning-alert">
           {rejectedEdgesCount} UNPROVEN NAKED ASSOCIATE EDGES REFUSED. {BOUNDARY}
         </p>
       )}

@@ -63,7 +63,7 @@ export const DocumentView: React.FC<DocumentViewProps> = ({
       </header>
 
       {isPreTrial && (
-        <p className="panel-alert catastrophic">
+        <p className="panel-alert warning-alert">
           PRE-TRIAL ASSERTION. Does not constitute judicial establishment of guilt. {BOUNDARY}
         </p>
       )}

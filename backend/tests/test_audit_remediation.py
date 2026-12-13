@@ -1,28 +1,76 @@
-import io
-import json
-import uuid
-import hashlib
-from datetime import date, datetime
-from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
 from contextlib import asynccontextmanager
+from datetime import date, datetime, timezone
+import hashlib
+import io
+from unittest.mock import AsyncMock, MagicMock, patch
+import uuid
 
-import pytest
+from blake3 import blake3
 from httpx import ASGITransport, AsyncClient
+from minio.error import S3Error
+import pytest
 
-from backend.app.main import app
-from backend.app.auth import AuthenticatedUser
+from backend.app.config import settings
+from backend.app.daemons.hash_broadcaster import (
+    GENESIS_HASH,
+    HashChainVerificationError,
+    SequentialHashChainBroadcaster,
+)
+from backend.app.main import app, lifespan
 from backend.app.services.disambiguation import (
     BengaliDisambiguationEvaluator,
     BengaliPhoneticEngine,
 )
-from backend.app.daemons.hash_broadcaster import SequentialHashChainBroadcaster
+from backend.app.services.storage import MinioWORMStorage
 from backend.tests.conftest import auth_headers, issue_token
+
+
+def _make_ledger_row(
+    leaf_index: int,
+    preceding_leaf_hash: str,
+    *,
+    action_type: str = "INSERT",
+    target_table: str = "source_registry",
+    ts_str: str = "2026-11-05 12:00:00+00",
+    tamper_current_hash: str | None = None,
+) -> dict:
+    target_uuid = str(uuid.uuid4())
+    actor_id = str(uuid.uuid4())
+    client_ip = "127.0.0.1"
+    data_hash = hashlib.sha256(f"payload-{leaf_index}".encode("utf-8")).hexdigest()
+    envelope = (
+        f"{leaf_index}{ts_str}{action_type}{target_table}"
+        f"{target_uuid}{actor_id}{client_ip}{data_hash}{preceding_leaf_hash}"
+    )
+    computed_hash = hashlib.sha256(envelope.encode("utf-8")).hexdigest()
+    return {
+        "leaf_index": leaf_index,
+        "timestamp": datetime(2026, 11, 5, 12, 0, 0, tzinfo=timezone.utc),
+        "timestamp_raw": ts_str,
+        "action_type": action_type,
+        "target_table": target_table,
+        "target_uuid": target_uuid,
+        "actor_user_id": actor_id,
+        "client_ip": client_ip,
+        "client_ip_raw": client_ip,
+        "data_payload_hash": data_hash,
+        "preceding_leaf_hash": preceding_leaf_hash,
+        "current_leaf_hash": tamper_current_hash or computed_hash,
+    }
+
+
+def _make_stream(data: bytes) -> MagicMock:
+    buf = io.BytesIO(data)
+    stream = MagicMock()
+    stream.read.side_effect = buf.read
+    stream.close = MagicMock()
+    stream.release_conn = MagicMock()
+    return stream
 
 
 @pytest.mark.asyncio
 class TestMission1DurableQuarantine:
-    """Mission 1: Evidentiary status control and court order verification."""
+    """Evidentiary status control, fail-closed quarantine, and court order verification."""
 
     async def test_caller_cannot_directly_pass_judicial_status(self):
         transport = ASGITransport(app=app)
@@ -43,6 +91,36 @@ class TestMission1DurableQuarantine:
             assert "CALLER_EVIDENTIARY_BYPASS_PROHIBITED" in resp.json()["detail"]
 
     @patch("backend.app.routers.events.db_manager")
+    async def test_quarantine_db_failure_returns_503_fail_closed(self, mock_db_manager):
+        @asynccontextmanager
+        async def failing_conn_ctx(**kwargs):
+            raise OSError("PostgreSQL unavailable")
+            yield  # pragma: no cover
+
+        mock_db_manager.connection = failing_conn_ctx
+
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            payload = {
+                "parent_case_number": "Khulna PS Case 202/2026",
+                "event_type": "FIR_REGISTRATION",
+                "thana_jurisdiction": "Labanchora",
+                "district": "Khulna",
+                "event_date": "2026-06-01",
+                "primary_source_id": str(uuid.uuid4()),
+                "procedural_weight": "FIR_COGNIZANCE",
+                "event_summary": "Unverified FIR when DB is offline.",
+                "judicial_validation_token": None,
+            }
+            resp = await client.post(
+                "/events/create",
+                json=payload,
+                headers=auth_headers(uuid.uuid4(), ["criminal:write"]),
+            )
+            assert resp.status_code == 503
+            assert "QUARANTINE PERSISTENCE FAILED" in resp.json()["detail"]
+
+    @patch("backend.app.routers.events.db_manager")
     async def test_tombstone_rejects_non_court_order_source(self, mock_db_manager):
         mock_conn = AsyncMock()
         tx_mock = MagicMock()
@@ -51,7 +129,6 @@ class TestMission1DurableQuarantine:
         mock_conn.transaction = MagicMock(return_value=tx_mock)
 
         mock_conn.fetchrow.side_effect = [
-            # V1 event row
             {
                 "event_id": uuid.uuid4(),
                 "parent_case_number": "Khulna Case 12",
@@ -60,7 +137,6 @@ class TestMission1DurableQuarantine:
                 "procedural_weight": "FIR_COGNIZANCE",
                 "is_superseded": False,
             },
-            # Non-court source or missing COURT_ORDER source_type
             None,
         ]
 
@@ -90,7 +166,7 @@ class TestMission1DurableQuarantine:
 
 @pytest.mark.asyncio
 class TestMission2FourEyesEnforcement:
-    """Mission 2: SQL layer four-eyes token bindings."""
+    """SQL layer four-eyes token bindings."""
 
     @patch("backend.app.routers.entity.db_manager")
     async def test_dual_key_rejects_identical_token_or_user(self, mock_db_manager):
@@ -111,64 +187,192 @@ class TestMission2FourEyesEnforcement:
 
 
 class TestMission3SequentialAuditLedger:
-    """Mission 3: Envelope metadata hashing & broadcaster recalculation."""
+    """Sequential hash-chain cursor persistence, cross-batch verification, and failure rejection."""
 
-    def test_broadcaster_detects_hash_tampering_and_halts(self, tmp_path):
+    def test_broadcaster_cursor_persists_index_and_hash(self, tmp_path):
         cursor_file = tmp_path / "broadcaster_cursor.json"
         broadcaster = SequentialHashChainBroadcaster(
             database_url="postgresql://fake@localhost/fake",
             signing_key="test-key",
             cursor_file_path=str(cursor_file),
         )
+        expected_hash = "a" * 64
+        broadcaster.commit_cursor(10, expected_hash)
+        assert broadcaster.get_last_cursor() == (10, expected_hash)
 
-        leaf_idx = 1
-        ts = "2026-11-05 12:00:00+00"
-        action = "INSERT"
-        table = "source_registry"
-        target_uuid = str(uuid.uuid4())
-        actor_id = str(uuid.uuid4())
-        client_ip = "127.0.0.1"
-        data_hash = hashlib.sha256(b"payload").hexdigest()
-        prev_hash = "0" * 64
+    def test_empty_signing_key_raises_value_error(self, tmp_path):
+        with pytest.raises(ValueError, match="signing_key"):
+            SequentialHashChainBroadcaster(
+                database_url="postgresql://fake@localhost/fake",
+                signing_key="",
+                cursor_file_path=str(tmp_path / "cursor.json"),
+            )
 
-        valid_envelope = f"{leaf_idx}{ts}{action}{table}{target_uuid}{actor_id}{client_ip}{data_hash}{prev_hash}"
-        valid_current_hash = hashlib.sha256(valid_envelope.encode("utf-8")).hexdigest()
-
-        # Commit cursor test
-        broadcaster.commit_cursor(10)
-        assert broadcaster.get_last_cursor() == 10
-
-        # Tampered record
-        tampered_record = {
-            "leaf_index": leaf_idx,
-            "timestamp": ts,
-            "timestamp_raw": ts,
-            "action_type": action,
-            "target_table": table,
-            "target_uuid": target_uuid,
-            "actor_user_id": actor_id,
-            "client_ip": client_ip,
-            "client_ip_raw": client_ip,
-            "data_payload_hash": data_hash,
-            "preceding_leaf_hash": prev_hash,
-            "current_leaf_hash": "f" * 64,  # Forged hash
-        }
-
-        # Run verification logic
-        envelope = (
-            f"{tampered_record['leaf_index']}{tampered_record['timestamp_raw']}"
-            f"{tampered_record['action_type']}{tampered_record['target_table']}"
-            f"{tampered_record['target_uuid']}{tampered_record['actor_user_id']}"
-            f"{tampered_record['client_ip_raw']}{tampered_record['data_payload_hash']}"
-            f"{tampered_record['preceding_leaf_hash']}"
+        broadcaster = SequentialHashChainBroadcaster(
+            database_url="postgresql://fake@localhost/fake",
+            signing_key="valid-key",
+            cursor_file_path=str(tmp_path / "cursor.json"),
         )
-        recalculated = hashlib.sha256(envelope.encode("utf-8")).hexdigest()
-        assert recalculated == valid_current_hash
-        assert recalculated != tampered_record["current_leaf_hash"]
+        broadcaster.signing_key = ""
+        with pytest.raises(ValueError, match="signing_key"):
+            broadcaster.compute_hmac_signature(b"payload")
+
+    @pytest.mark.asyncio
+    async def test_cross_batch_execute_broadcast_cycle_succeeds_and_advances_cursor(self, tmp_path):
+        cursor_file = tmp_path / "broadcaster_cursor.json"
+        broadcaster = SequentialHashChainBroadcaster(
+            database_url="postgresql://fake@localhost/fake",
+            signing_key="test-hmac-key",
+            remote_webhook_url="https://witness.example.invalid/hook",
+            cursor_file_path=str(cursor_file),
+        )
+
+        row1 = _make_ledger_row(1, GENESIS_HASH)
+        row2 = _make_ledger_row(2, row1["current_leaf_hash"])
+        row3 = _make_ledger_row(3, row2["current_leaf_hash"])
+        row4 = _make_ledger_row(4, row3["current_leaf_hash"])
+
+        mock_conn = AsyncMock()
+        tx_mock = MagicMock()
+        tx_mock.__aenter__ = AsyncMock(return_value=None)
+        tx_mock.__aexit__ = AsyncMock(return_value=None)
+        mock_conn.transaction = MagicMock(return_value=tx_mock)
+        mock_conn.fetch.side_effect = [[row1, row2], [row3, row4]]
+
+        pool = MagicMock()
+        acquire_ctx = MagicMock()
+        acquire_ctx.__aenter__ = AsyncMock(return_value=mock_conn)
+        acquire_ctx.__aexit__ = AsyncMock(return_value=None)
+        pool.acquire.return_value = acquire_ctx
+
+        http_client = AsyncMock()
+        http_client.post.return_value = MagicMock(status_code=200)
+
+        await broadcaster.execute_broadcast_cycle(pool, http_client)
+        assert broadcaster.get_last_cursor() == (2, row2["current_leaf_hash"])
+        assert http_client.post.call_count == 1
+
+        await broadcaster.execute_broadcast_cycle(pool, http_client)
+        assert broadcaster.get_last_cursor() == (4, row4["current_leaf_hash"])
+        assert http_client.post.call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_cross_batch_preceding_hash_mismatch_rejects_batch2(self, tmp_path):
+        cursor_file = tmp_path / "broadcaster_cursor.json"
+        broadcaster = SequentialHashChainBroadcaster(
+            database_url="postgresql://fake@localhost/fake",
+            signing_key="test-hmac-key",
+            remote_webhook_url="https://witness.example.invalid/hook",
+            cursor_file_path=str(cursor_file),
+        )
+
+        row1 = _make_ledger_row(1, GENESIS_HASH)
+        row2 = _make_ledger_row(2, row1["current_leaf_hash"])
+        # Batch 2 row 3 points to wrong predecessor hash instead of row2["current_leaf_hash"]
+        bad_row3 = _make_ledger_row(3, "e" * 64)
+
+        mock_conn = AsyncMock()
+        tx_mock = MagicMock()
+        tx_mock.__aenter__ = AsyncMock(return_value=None)
+        tx_mock.__aexit__ = AsyncMock(return_value=None)
+        mock_conn.transaction = MagicMock(return_value=tx_mock)
+        mock_conn.fetch.side_effect = [[row1, row2], [bad_row3]]
+
+        pool = MagicMock()
+        acquire_ctx = MagicMock()
+        acquire_ctx.__aenter__ = AsyncMock(return_value=mock_conn)
+        acquire_ctx.__aexit__ = AsyncMock(return_value=None)
+        pool.acquire.return_value = acquire_ctx
+
+        http_client = AsyncMock()
+        http_client.post.return_value = MagicMock(status_code=200)
+
+        await broadcaster.execute_broadcast_cycle(pool, http_client)
+        assert broadcaster.get_last_cursor() == (2, row2["current_leaf_hash"])
+
+        with pytest.raises(HashChainVerificationError, match="Predecessor hash mismatch"):
+            await broadcaster.execute_broadcast_cycle(pool, http_client)
+
+        assert http_client.post.call_count == 1
+        assert broadcaster.get_last_cursor() == (2, row2["current_leaf_hash"])
+
+    @pytest.mark.asyncio
+    async def test_cross_batch_index_gap_rejects_batch2(self, tmp_path):
+        cursor_file = tmp_path / "broadcaster_cursor.json"
+        broadcaster = SequentialHashChainBroadcaster(
+            database_url="postgresql://fake@localhost/fake",
+            signing_key="test-hmac-key",
+            remote_webhook_url="https://witness.example.invalid/hook",
+            cursor_file_path=str(cursor_file),
+        )
+
+        row1 = _make_ledger_row(1, GENESIS_HASH)
+        row2 = _make_ledger_row(2, row1["current_leaf_hash"])
+        gap_row4 = _make_ledger_row(4, row2["current_leaf_hash"])
+
+        mock_conn = AsyncMock()
+        tx_mock = MagicMock()
+        tx_mock.__aenter__ = AsyncMock(return_value=None)
+        tx_mock.__aexit__ = AsyncMock(return_value=None)
+        mock_conn.transaction = MagicMock(return_value=tx_mock)
+        mock_conn.fetch.side_effect = [[row1, row2], [gap_row4]]
+
+        pool = MagicMock()
+        acquire_ctx = MagicMock()
+        acquire_ctx.__aenter__ = AsyncMock(return_value=mock_conn)
+        acquire_ctx.__aexit__ = AsyncMock(return_value=None)
+        pool.acquire.return_value = acquire_ctx
+
+        http_client = AsyncMock()
+        http_client.post.return_value = MagicMock(status_code=200)
+
+        await broadcaster.execute_broadcast_cycle(pool, http_client)
+        with pytest.raises(HashChainVerificationError, match="Sequence gap"):
+            await broadcaster.execute_broadcast_cycle(pool, http_client)
+
+        assert http_client.post.call_count == 1
+        assert broadcaster.get_last_cursor() == (2, row2["current_leaf_hash"])
+
+    @pytest.mark.asyncio
+    async def test_mid_batch_tampering_rejects_entire_batch_without_prefix_broadcast(self, tmp_path):
+        cursor_file = tmp_path / "broadcaster_cursor.json"
+        broadcaster = SequentialHashChainBroadcaster(
+            database_url="postgresql://fake@localhost/fake",
+            signing_key="test-hmac-key",
+            remote_webhook_url="https://witness.example.invalid/hook",
+            cursor_file_path=str(cursor_file),
+        )
+
+        row1 = _make_ledger_row(1, GENESIS_HASH)
+        row2 = _make_ledger_row(2, row1["current_leaf_hash"])
+        row3_tampered = _make_ledger_row(3, row2["current_leaf_hash"], tamper_current_hash="f" * 64)
+        row4 = _make_ledger_row(4, "f" * 64)
+        row5 = _make_ledger_row(5, row4["current_leaf_hash"])
+
+        mock_conn = AsyncMock()
+        tx_mock = MagicMock()
+        tx_mock.__aenter__ = AsyncMock(return_value=None)
+        tx_mock.__aexit__ = AsyncMock(return_value=None)
+        mock_conn.transaction = MagicMock(return_value=tx_mock)
+        mock_conn.fetch.return_value = [row1, row2, row3_tampered, row4, row5]
+
+        pool = MagicMock()
+        acquire_ctx = MagicMock()
+        acquire_ctx.__aenter__ = AsyncMock(return_value=mock_conn)
+        acquire_ctx.__aexit__ = AsyncMock(return_value=None)
+        pool.acquire.return_value = acquire_ctx
+
+        http_client = AsyncMock()
+
+        with pytest.raises(HashChainVerificationError, match="digest mismatch"):
+            await broadcaster.execute_broadcast_cycle(pool, http_client)
+
+        assert http_client.post.call_count == 0
+        assert broadcaster.get_last_cursor() == (0, GENESIS_HASH)
 
 
 class TestMission5DefeatFalseEquivalence:
-    """Mission 5: No name collapse dicts, explicit insufficient data flags."""
+    """No name collapse dicts, explicit insufficient data flags."""
 
     def test_mahmud_does_not_collapse_to_mohammad(self):
         norm_mahmud = BengaliPhoneticEngine.normalize_text("মাহমুদ হাসান")
@@ -179,8 +383,8 @@ class TestMission5DefeatFalseEquivalence:
         candidate = BengaliDisambiguationEvaluator.evaluate_pair(
             target_entity_id=str(uuid.uuid4()),
             name_bn_1="রফিকুল ইসলাম",
-            father_name_bn_1=None,  # Missing father name
-            thana_1=None,          # Missing thana
+            father_name_bn_1=None,
+            thana_1=None,
             age_1=35,
             cand_entity_id=str(uuid.uuid4()),
             name_bn_2="রফিকুল ইসলাম",
@@ -233,13 +437,25 @@ class TestMission5DefeatFalseEquivalence:
 
 @pytest.mark.asyncio
 class TestMission6HealthAndSensitiveExportAudit:
-    """Mission 6: Rigorous health checks and export auditing."""
+    """Health checks (DB + WORM retention), startup fail-closed behavior, and export auditing."""
+
+    @patch("backend.app.main.db_manager")
+    async def test_lifespan_fails_when_db_unreachable(self, mock_db):
+        mock_db.connect = AsyncMock(side_effect=RuntimeError("DB unreachable"))
+        mock_db.disconnect = AsyncMock()
+        with patch.object(settings, "ALLOW_DEGRADED_STARTUP", False):
+            with pytest.raises(RuntimeError, match="PostgreSQL connection failed"):
+                async with lifespan(app):
+                    pass
 
     @patch("backend.app.main.db_manager")
     @patch("backend.app.main.storage_service")
     async def test_health_check_returns_503_on_db_down(self, mock_storage, mock_db):
         mock_db.execute = AsyncMock(side_effect=RuntimeError("DB Connection Lost"))
-        mock_storage.client.bucket_exists.return_value = True
+        mock_storage.verify_worm_compliance.return_value = {
+            "object_lock_enabled": True,
+            "retention_mode": "COMPLIANCE",
+        }
 
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
@@ -249,20 +465,47 @@ class TestMission6HealthAndSensitiveExportAudit:
 
     @patch("backend.app.main.db_manager")
     @patch("backend.app.main.storage_service")
-    async def test_health_check_returns_503_on_minio_down(self, mock_storage, mock_db):
+    async def test_health_check_returns_503_on_minio_or_retention_missing(self, mock_storage, mock_db):
         mock_db.execute = AsyncMock(return_value="SELECT 1")
-        mock_storage.client.bucket_exists.side_effect = RuntimeError("MinIO unreachable")
+        mock_storage.verify_worm_compliance.side_effect = RuntimeError(
+            "Bucket 'attilan' lacks active COMPLIANCE default retention"
+        )
 
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
             resp = await client.get("/health")
             assert resp.status_code == 503
             assert resp.json()["detail"]["status"] == "DEGRADED"
+            assert "COMPLIANCE" in resp.json()["detail"]["failures"][0]
 
+    @patch("backend.app.main.db_manager")
+    @patch("backend.app.main.storage_service")
+    async def test_health_check_returns_200_when_db_and_worm_operational(self, mock_storage, mock_db):
+        mock_db.execute = AsyncMock(return_value="SELECT 1")
+        mock_storage.verify_worm_compliance.return_value = {
+            "object_lock_enabled": True,
+            "retention_mode": "COMPLIANCE",
+            "duration": 3650,
+            "duration_unit": "Days",
+        }
+
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            resp = await client.get("/health")
+            assert resp.status_code == 200
+            body = resp.json()
+            assert body["status"] == "OPERATIONAL"
+            assert body["worm"]["retention_mode"] == "COMPLIANCE"
+            assert "compliance" not in body
+
+    @patch("backend.app.routers.export.storage_service")
     @patch("backend.app.routers.export.db_manager")
-    async def test_sensitive_export_audits_to_ledger(self, mock_db_manager):
+    async def test_sensitive_export_audits_to_ledger(self, mock_db_manager, mock_storage):
         source_id = uuid.uuid4()
         now = datetime.now()
+        payload_bytes = b"Verified S3 evidence bytes"
+        mock_storage.bucket_name = "bucket"
+        mock_storage.get_object.return_value = _make_stream(payload_bytes)
 
         mock_conn = AsyncMock()
         mock_conn.fetchrow.side_effect = [
@@ -274,9 +517,10 @@ class TestMission6HealthAndSensitiveExportAudit:
                 "publication_date": date(2026, 4, 15),
                 "ingestion_timestamp": now,
                 "storage_uri": "s3://bucket/order.pdf",
-                "sha256_hash": "a" * 64,
-                "blake3_hash": "b" * 64,
+                "sha256_hash": hashlib.sha256(payload_bytes).hexdigest(),
+                "blake3_hash": blake3(payload_bytes).hexdigest(),
                 "uploaded_by_user_id": uuid.uuid4(),
+                "upload_status": "STORED_COMPLIANCE_LOCK",
             },
             None,
         ]
@@ -294,18 +538,21 @@ class TestMission6HealthAndSensitiveExportAudit:
                 headers=auth_headers(uuid.uuid4(), ["evidence:export"]),
             )
             assert resp.status_code == 200
-            # Verify log_sensitive_export_audit was executed on connection
             mock_conn.execute.assert_called_with(
                 "SELECT log_sensitive_export_audit('source_registry', $1, $2)",
                 source_id,
                 "json",
             )
 
+    @patch("backend.app.routers.export.storage_service")
     @patch("backend.app.routers.export.db_manager")
-    async def test_sensitive_export_fails_closed_412_on_audit_error(self, mock_db_manager):
-        """P1-6: Verifies fail-open prevention: export raises HTTP 412 if audit log insert fails."""
+    async def test_sensitive_export_fails_closed_412_on_audit_error(self, mock_db_manager, mock_storage):
+        """Export raises HTTP 412 if audit log insert fails."""
         source_id = uuid.uuid4()
         now = datetime.now()
+        payload_bytes = b"Verified S3 evidence bytes"
+        mock_storage.bucket_name = "bucket"
+        mock_storage.get_object.return_value = _make_stream(payload_bytes)
 
         mock_conn = AsyncMock()
         mock_conn.fetchrow.side_effect = [
@@ -317,13 +564,13 @@ class TestMission6HealthAndSensitiveExportAudit:
                 "publication_date": date(2026, 4, 15),
                 "ingestion_timestamp": now,
                 "storage_uri": "s3://bucket/order.pdf",
-                "sha256_hash": "a" * 64,
-                "blake3_hash": "b" * 64,
+                "sha256_hash": hashlib.sha256(payload_bytes).hexdigest(),
+                "blake3_hash": blake3(payload_bytes).hexdigest(),
                 "uploaded_by_user_id": uuid.uuid4(),
+                "upload_status": "STORED_COMPLIANCE_LOCK",
             },
             None,
         ]
-        # Simulate audit ledger execution failure
         mock_conn.execute.side_effect = RuntimeError("Ledger lock contention or write failure")
 
         @asynccontextmanager
@@ -342,12 +589,11 @@ class TestMission6HealthAndSensitiveExportAudit:
             assert "Mandatory audit trail insertion failed" in resp.json()["detail"]
 
 
-class TestMission7P0P1AuditRemediations:
-    """Verifies November audit remediations: P0-3, P1-3, P1-5."""
+class TestMission7InputAndStorageGuards:
+    """Verifies query validation, batch limits, upload caps, and S3 error handling."""
 
     @pytest.mark.asyncio
     async def test_search_rejects_empty_whitespace_query_400(self):
-        """P0-3: Entity requests failing constraint length(trim(input_str)) == 0 abort with HTTP 400."""
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
             headers = auth_headers(uuid.uuid4(), ["entity:read"])
@@ -357,7 +603,6 @@ class TestMission7P0P1AuditRemediations:
 
     @pytest.mark.asyncio
     async def test_disambiguation_rejects_empty_whitespace_bn_query_400(self):
-        """P0-3: Disambiguation evaluation rejects empty primary_name_bn with HTTP 400."""
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
             headers = auth_headers(uuid.uuid4(), ["entity:read"])
@@ -369,43 +614,49 @@ class TestMission7P0P1AuditRemediations:
             assert resp.status_code == 400
             assert "primary_name_bn" in resp.json()["detail"]
 
-    def test_calculate_batch_integrity_catastrophic_abort_on_gap(self):
-        """P1-3: Catastrophic abort if local index vs predecessor block sequence gap discovered."""
+    def test_calculate_batch_integrity_rejects_sequence_gap(self):
         broadcaster = SequentialHashChainBroadcaster(
             database_url="postgresql://fake@localhost/fake",
             signing_key="audit-key-test",
         )
         batch = [
-            {
-                "leaf_index": 1,
-                "current_leaf_hash": "a" * 64,
-                "data_payload_hash": "d" * 64,
-            },
-            {
-                "leaf_index": 3,  # Gap: expected 2, got 3
-                "current_leaf_hash": "b" * 64,
-                "data_payload_hash": "e" * 64,
-            },
+            {"leaf_index": 1, "current_leaf_hash": "a" * 64, "data_payload_hash": "d" * 64},
+            {"leaf_index": 3, "current_leaf_hash": "b" * 64, "data_payload_hash": "e" * 64},
         ]
-        with pytest.raises(RuntimeError) as exc_info:
+        with pytest.raises(HashChainVerificationError, match="HASH_CHAIN_VERIFICATION_FAILED"):
             broadcaster.calculate_batch_integrity(batch)
-        assert "CATASTROPHIC ABORT" in str(exc_info.value)
-        assert "sequence gap discovered" in str(exc_info.value)
 
     def test_calculate_batch_integrity_enforces_batch_limit(self):
-        """P1-3: Enforces 50 max chunk block limit."""
         broadcaster = SequentialHashChainBroadcaster(
             database_url="postgresql://fake@localhost/fake",
             signing_key="audit-key-test",
         )
         oversized_batch = [{"leaf_index": i, "current_leaf_hash": "a" * 64} for i in range(1, 52)]
-        with pytest.raises(ValueError) as exc_info:
+        with pytest.raises(ValueError, match="50-record limit"):
             broadcaster.calculate_batch_integrity(oversized_batch)
-        assert "50 hardware limit" in str(exc_info.value)
+
+    @pytest.mark.asyncio
+    async def test_ingest_rejects_oversized_upload_413(self):
+        transport = ASGITransport(app=app)
+        with patch.object(settings, "MAX_UPLOAD_BYTES", 16):
+            async with AsyncClient(transport=transport, base_url="http://test") as client:
+                files = {"file": ("oversized.pdf", b"X" * 32, "application/pdf")}
+                data = {
+                    "source_type": "COURT_ORDER",
+                    "document_reference": "Ref-413",
+                    "issuing_authority": "Auth",
+                    "publication_date": "2026-05-12",
+                }
+                resp = await client.post(
+                    "/ingest",
+                    files=files,
+                    data=data,
+                    headers=auth_headers(uuid.uuid4(), ["evidence:ingest"]),
+                )
+                assert resp.status_code == 413
 
     @pytest.mark.asyncio
     async def test_invalid_hex_source_signature_rejected_422(self):
-        """Verifies invalid hex source_signature raises HTTP 422."""
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
             files = {"file": ("test.pdf", b"Content", "application/pdf")}
@@ -427,7 +678,6 @@ class TestMission7P0P1AuditRemediations:
 
     @pytest.mark.asyncio
     async def test_unsupported_export_format_rejected_422(self):
-        """Verifies unsupported export format raises HTTP 422."""
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
             resp = await client.get(
@@ -437,11 +687,25 @@ class TestMission7P0P1AuditRemediations:
             assert resp.status_code == 422
             assert "Unsupported export format" in resp.json()["detail"]
 
-    def test_storage_object_name_normalization(self):
-        """Verifies S3 object key traversal prevention in MinioWORMStorage."""
-        from backend.app.services.storage import MinioWORMStorage
+    def test_storage_object_name_normalization_and_error_propagation(self):
         assert MinioWORMStorage._normalize_object_name("evidence/2026/test.pdf") == "evidence/2026/test.pdf"
         assert MinioWORMStorage._normalize_object_name("evidence\\2026\\test.pdf") == "evidence/2026/test.pdf"
         assert MinioWORMStorage._normalize_object_name("/evidence/../2026/./test.pdf") == "evidence/2026/test.pdf"
         with pytest.raises(ValueError):
             MinioWORMStorage._normalize_object_name("/../..")
+
+        storage = MinioWORMStorage()
+        storage.bucket_name = "attilan-evidence-worm"
+        mock_client = MagicMock()
+        mock_client.bucket_exists.return_value = False
+        mock_client.make_bucket.side_effect = S3Error(
+            code="AccessDenied",
+            message="Denied",
+            resource="attilan-evidence-worm",
+            request_id="r1",
+            host_id="h1",
+            response=None,
+        )
+        storage.client = mock_client
+        with pytest.raises(S3Error):
+            storage.ensure_bucket_exists()

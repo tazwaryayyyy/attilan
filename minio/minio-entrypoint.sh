@@ -1,40 +1,53 @@
-#!/usr/bin/sh
-# minio-entrypoint.sh — starts minio server then runs WORM provisioning.
-# Runs inside the minio_worm container (cgr.dev/chainguard/minio).
-# Both `minio` and `mc` are available at /usr/bin/.
-set -e
+#!/bin/sh
+# minio-entrypoint.sh — runs inside the one-shot minio_setup container
+# (cgr.dev/chainguard/minio-client:latest-dev) to provision the Object Lock WORM
+# bucket with mandatory COMPLIANCE retention and create the scoped API user.
+# Fails non-zero on any error so fastapi_engine does not start unprovisioned.
+set -eu
 
-# Start MinIO server in the background.
-echo "[minio-entrypoint] Starting MinIO server..."
-minio server /data --console-address ":9001" &
-MINIO_PID=$!
+MINIO_ENDPOINT_URL="${MINIO_ENDPOINT_URL:-http://minio-worm:9000}"
 
-# Wait for the API to be ready.
-echo "[minio-entrypoint] Waiting for MinIO API..."
-until mc ready local 2>/dev/null; do
+echo "[minio-setup] Waiting for MinIO API at ${MINIO_ENDPOINT_URL}..."
+ATTEMPTS=0
+MAX_ATTEMPTS=60
+until mc alias set local "${MINIO_ENDPOINT_URL}" "${MINIO_ROOT_USER}" "${MINIO_ROOT_PASSWORD}" >/dev/null 2>&1 \
+  && mc ready local >/dev/null 2>&1; do
+  ATTEMPTS=$((ATTEMPTS + 1))
+  if [ "${ATTEMPTS}" -ge "${MAX_ATTEMPTS}" ]; then
+    echo "[minio-setup] ERROR: Timed out waiting for MinIO API at ${MINIO_ENDPOINT_URL}." >&2
+    exit 1
+  fi
   sleep 1
 done
-echo "[minio-entrypoint] MinIO is ready."
+echo "[minio-setup] MinIO is ready."
 
-# Authenticate local alias using root credentials
-mc alias set local http://127.0.0.1:9000 "${MINIO_ROOT_USER}" "${MINIO_ROOT_PASSWORD}"
+# Create WORM bucket idempotently (Object Lock must be enabled at bucket creation).
+echo "[minio-setup] Ensuring Object Lock bucket: ${MINIO_EVIDENCE_BUCKET}"
+if ! mc ls "local/${MINIO_EVIDENCE_BUCKET}" >/dev/null 2>&1; then
+  mc mb --with-lock "local/${MINIO_EVIDENCE_BUCKET}"
+else
+  echo "[minio-setup] Bucket already exists; verifying Object Lock retention."
+fi
 
-# Provision WORM bucket and API user.
-echo "[minio-entrypoint] Creating bucket: ${MINIO_EVIDENCE_BUCKET}"
-mc mb --with-lock "local/${MINIO_EVIDENCE_BUCKET}" 2>/dev/null || echo "[minio-entrypoint] Bucket already exists."
+echo "[minio-setup] Enforcing COMPLIANCE default retention: 3650d"
+mc retention set --default COMPLIANCE 3650d "local/${MINIO_EVIDENCE_BUCKET}"
 
-echo "[minio-entrypoint] Setting COMPLIANCE retention: 3650d"
-mc retention set --default COMPLIANCE 3650d "local/${MINIO_EVIDENCE_BUCKET}" || true
+RETENTION_INFO=$(mc retention info --default "local/${MINIO_EVIDENCE_BUCKET}")
+echo "[minio-setup] Verified default retention: ${RETENTION_INFO}"
+case "${RETENTION_INFO}" in
+  *COMPLIANCE*) ;;
+  *)
+    echo "[minio-setup] ERROR: Bucket lacks active COMPLIANCE retention." >&2
+    exit 1
+    ;;
+esac
 
-echo "[minio-entrypoint] Creating API user: ${MINIO_API_USER}"
-mc admin user add local "${MINIO_API_USER}" "${MINIO_API_PASSWORD}" 2>/dev/null || echo "[minio-entrypoint] User already exists."
+echo "[minio-setup] Ensuring API user: ${MINIO_API_USER}"
+if ! mc admin user info local "${MINIO_API_USER}" >/dev/null 2>&1; then
+  mc admin user add local "${MINIO_API_USER}" "${MINIO_API_PASSWORD}"
+fi
 
-echo "[minio-entrypoint] Attaching readwrite policy to: ${MINIO_API_USER}"
-mc admin policy attach local readwrite --user "${MINIO_API_USER}" 2>/dev/null || true
+echo "[minio-setup] Attaching readwrite policy to: ${MINIO_API_USER}"
+mc admin policy attach local readwrite --user "${MINIO_API_USER}"
 
-echo "[minio-entrypoint] WORM provisioning complete."
-mc stat "local/${MINIO_EVIDENCE_BUCKET}" || true
-
-# Hand control back to the MinIO server process.
-wait ${MINIO_PID}
-
+echo "[minio-setup] WORM provisioning complete."

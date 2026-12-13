@@ -1,8 +1,22 @@
-# Production TLS Certificates 
+# TLS Certificates
 
-Store validated domain TLS payloads directly here:
-- `fullchain.pem`: Canonical complete certificate assembly from Certificate Authority. 
-- `privkey.pem`: Companion RSA/ECDSA keying material. 
+`nginx_gateway` (`docker-compose.prod.yml`) mounts this directory at `/etc/nginx/certs:ro` and requires:
 
-Protocol configuration restricts negotiation strictly to TLS 1.3 `ssl_protocols TLSv1.3`. 
-Files absent during stack instantiation result in critical halt directives at Edge initialization. Ensure keys remain outside standard version tracking boundaries.
+- `fullchain.pem`: X.509 certificate chain (PEM).
+- `privkey.pem`: Matching RSA or ECDSA private key (PEM).
+
+`nginx/nginx.prod.conf` enforces `ssl_protocols TLSv1.3`. Certificate and key files (`*.pem`, `*.key`, `*.crt`) are ignored by `.gitignore` and must never be committed.
+
+## Local Development Certificate Generation
+
+Generate an ephemeral self-signed `localhost` certificate before running `docker-compose.prod.yml` locally:
+
+```sh
+openssl req -x509 -newkey rsa:2048 -nodes -days 30 \
+  -keyout nginx/certs/privkey.pem \
+  -out nginx/certs/fullchain.pem \
+  -subj "/CN=localhost" \
+  -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"
+```
+
+For real deployments, provide CA-issued certificates outside version control.
